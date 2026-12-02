@@ -2142,7 +2142,8 @@ int baseSSLCom<L4Proto>::ct_verify_callback(const CT_POLICY_EVAL_CTX *ctx, const
 
                 // eliminate in Release
                 _if_deb {
-                    const CTLOG_STORE *log_store = SSL_CTX_get0_ctlog_store(SSLFactory::factory().default_tls_client_cx());
+                    const CTLOG_STORE *log_store =
+                        CT_POLICY_EVAL_CTX_get0_log_store(ctx);
 
                     BioMemory bm;
                     SCT_print(sc_entry, bm, 4, log_store);
@@ -2383,9 +2384,8 @@ void baseSSLCom<L4Proto>::init_client() {
 
     if(l4_proto() == SOCK_STREAM) {
 
-        sslcom_ctx = factory()->default_tls_client_cx();
-        if(sslcom_ctx)
-            sslcom_ssl = SSL_new(sslcom_ctx);
+        sslcom_ssl = factory()->new_default_tls_client();
+        sslcom_ctx = sslcom_ssl ? SSL_get_SSL_CTX(sslcom_ssl) : nullptr;
     } else 
     if(l4_proto() == SOCK_DGRAM) {
 

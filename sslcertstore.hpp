@@ -35,6 +35,7 @@
 #include <mpstd.hpp>
 #include <sslcertval.hpp>
 #include <socle_size.hpp>
+#include <ossl_util.hpp>
 
 #include <regex>
 #include <thread>
@@ -172,7 +173,6 @@ struct CertificateChainCtx {
 
 class CertCacheEntry {
 public:
-
     explicit CertCacheEntry(CertificateChainCtx v) : entry_(std::move(v)) { };
     CertCacheEntry(CertCacheEntry const& v) = delete;
     CertCacheEntry& operator=(CertCacheEntry const& v) = delete;
@@ -233,7 +233,6 @@ struct SSLFactorySizing {
 class SSLFactory : public SSLFactorySizing {
 
 public:
-
     struct config_t {
         constexpr static const char* CL_CERTF = "cl-cert.pem";
         constexpr static const char* CL_KEYF = "cl-key.pem";
@@ -347,13 +346,14 @@ public:
     std::string& certs_password() { return certs_password_; };
 
     std::string ctlog_ = "ct_log_list.cnf";
-    std::string& ctlogfile() { return ctlog_; };
+    void configure_ctlog_file(std::string path);
+    std::string ctlogfile_snapshot() const;
 
-    bool is_ct_available() const { return is_ct_available_; };
+    bool is_ct_available() const { return is_ct_available_.load(); };
 
 private:
-    void is_ct_available(bool n) { is_ct_available_ = n; };
-    bool is_ct_available_ = false;
+    void is_ct_available(bool n) { is_ct_available_.store(n); };
+    std::atomic_bool is_ct_available_ = false;
     
     std::atomic_long serial {0xCABA1AL};
     
@@ -423,6 +423,9 @@ public:
     SSLFactory& init();
 
     SSL_CTX* client_ctx_setup(const char* ciphers = nullptr);
+    SSL* new_default_tls_client();
+    socle::ossl::ssl_ctx_ptr make_client_ctx(std::string const& ctlog_file);
+    bool replace_def_tls_client_ctx(socle::ossl::ssl_ctx_ptr replacement);
     SSL_CTX* server_ctx_setup(EVP_PKEY* priv = nullptr, X509* cert = nullptr, const char* ciphers = nullptr);
 
     SSL_CTX* client_dtls_ctx_setup(const char* ciphers = nullptr);

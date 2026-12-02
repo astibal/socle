@@ -559,16 +559,79 @@ SSL_CTX* SSLFactory::client_ctx_setup(const char* ciphers) {
     SSL_CTX_set_keylog_callback(ctx, SSLCom::ssl_keylog_callback);
     #endif
 
+    const auto ctlog_path = ctlogfile_snapshot();
     struct stat s{};
-    if (stat(SSLFactory::ctlogfile().c_str(), &s) == 0) {
-        if (SSL_CTX_set_ctlog_list_file(ctx, SSLFactory::ctlogfile().c_str()) == 1) {
+    if (!ctlog_path.empty() && stat(ctlog_path.c_str(), &s) == 0) {
+        if (SSL_CTX_set_ctlog_list_file(ctx, ctlog_path.c_str()) == 1) {
             is_ct_available(true);
         }
-    } else {
-        _war("certificate transparency log not found: %s", SSLFactory::ctlogfile().c_str());
+    } else if(!ctlog_path.empty()) {
+        _war("certificate transparency log not found: %s", ctlog_path.c_str());
     }
 
     return ctx;
+}
+
+std::string SSLFactory::ctlogfile_snapshot() const {
+    auto lock_ = std::scoped_lock(lock());
+    return ctlog_;
+}
+
+void SSLFactory::configure_ctlog_file(std::string path) {
+    auto lock_ = std::scoped_lock(lock());
+    ctlog_ = std::move(path);
+    is_ct_available(false);
+}
+
+SSL* SSLFactory::new_default_tls_client() {
+    auto lock_ = std::scoped_lock(lock());
+    return def_cl_ctx ? SSL_new(def_cl_ctx) : nullptr;
+}
+
+socle::ossl::ssl_ctx_ptr SSLFactory::make_client_ctx(std::string const& ctlog_file) {
+    auto* candidate_store = CTLOG_STORE_new();
+    if(!candidate_store) return {nullptr, SSL_CTX_free};
+    const bool valid_file =
+        CTLOG_STORE_load_file(candidate_store, ctlog_file.c_str()) == 1;
+    CTLOG_STORE_free(candidate_store);
+    if(!valid_file) return {nullptr, SSL_CTX_free};
+
+    socle::ossl::ssl_ctx_ptr candidate(
+        SSL_CTX_new(SSLv23_client_method()), SSL_CTX_free);
+    if(!candidate || !set_verify_locations(candidate.get()))
+        return {nullptr, SSL_CTX_free};
+    if(SSL_CTX_set_cipher_list(candidate.get(), SSLCom::ci_default_filter) != 1)
+        return {nullptr, SSL_CTX_free};
+
+    auto context_options = def_cl_options;
+#ifdef USE_OPENSSL300
+    if(options::ktls) context_options |= SSL_OP_ENABLE_KTLS;
+#endif
+    SSL_CTX_set_options(candidate.get(), context_options);
+    SSL_CTX_set_session_cache_mode(
+        candidate.get(), SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
+    SSL_CTX_sess_set_new_cb(candidate.get(), SSLCom::new_session_callback);
+    SSL_CTX_set_client_cert_cb(candidate.get(), SSLCom::ssl_client_cert_callback);
+    SSL_CTX_set_tlsext_status_cb(candidate.get(), SSLCom::status_resp_callback);
+    SSL_CTX_set_tlsext_status_arg(candidate.get(), nullptr);
+#ifdef USE_OPENSSL111
+    SSL_CTX_set_keylog_callback(candidate.get(), SSLCom::ssl_keylog_callback);
+#endif
+    if(SSL_CTX_set_ctlog_list_file(candidate.get(), ctlog_file.c_str()) != 1)
+        return {nullptr, SSL_CTX_free};
+    return candidate;
+}
+
+bool SSLFactory::replace_def_tls_client_ctx(socle::ossl::ssl_ctx_ptr replacement) {
+    if(!replacement) return false;
+
+    socle::ossl::ssl_ctx_ptr previous(nullptr, SSL_CTX_free);
+    {
+        auto lock_ = std::scoped_lock(lock());
+        previous.reset(std::exchange(def_cl_ctx, replacement.release()));
+        is_ct_available(true);
+    }
+    return true;
 }
 
 SSL_CTX* SSLFactory::client_dtls_ctx_setup(const char* ciphers) {

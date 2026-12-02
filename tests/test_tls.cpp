@@ -3,12 +3,16 @@
 #include <sslcom.hpp>
 #include <sslmitmcom.hpp>
 #include <algorithm>
+#include <atomic>
 #include <arpa/inet.h>
+#include <array>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <regex>
+#include <thread>
+#include <vector>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -4790,4 +4794,115 @@ TEST(TLS_Tests, RoutedIpSanUsesOriginalDestinationAndUnroutedIpIsUnchanged) {
     }
     client.peer(nullptr);
     backend.peer(nullptr);
+}
+
+TEST(TLS_Tests, DefaultClientContextReplacementIsSafeDuringConcurrentUse) {
+    constexpr std::size_t connection_thread_count = 6;
+    constexpr std::size_t connections_per_thread = 5000;
+    constexpr std::size_t replacement_count = 5000;
+    constexpr std::size_t retained_connections_per_thread = 32;
+
+    auto& factory = SSLFactory::factory();
+    socle::ossl::ssl_ctx_ptr original_context(nullptr, SSL_CTX_free);
+    socle::ossl::ssl_ptr original_connection(
+        factory.new_default_tls_client(), SSL_free);
+    if(original_connection) {
+        auto* context = SSL_get_SSL_CTX(original_connection.get());
+        ASSERT_NE(context, nullptr);
+        ASSERT_EQ(SSL_CTX_up_ref(context), 1);
+        original_context.reset(context);
+    }
+
+    const int identity_index = SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    ASSERT_GE(identity_index, 0);
+    std::array<unsigned char, 2> identities {0x5a, 0xa5};
+    auto make_context = [&](std::size_t generation) {
+        socle::ossl::ssl_ctx_ptr context(
+            SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+        if(context) {
+            SSL_CTX_set_ex_data(context.get(), identity_index,
+                                &identities[generation % identities.size()]);
+        }
+        return context;
+    };
+
+    auto initial_context = make_context(0);
+    ASSERT_NE(initial_context, nullptr);
+    ASSERT_TRUE(factory.replace_def_tls_client_ctx(std::move(initial_context)));
+
+    std::atomic<std::size_t> ready_threads {0};
+    std::atomic<bool> start {false};
+    std::atomic<std::size_t> failures {0};
+    std::atomic<std::size_t> created_connections {0};
+
+    std::vector<std::thread> connection_threads;
+    connection_threads.reserve(connection_thread_count);
+    for(std::size_t thread_index = 0;
+        thread_index < connection_thread_count; ++thread_index) {
+        connection_threads.emplace_back([&] {
+            std::vector<socle::ossl::ssl_ptr> retained;
+            retained.reserve(retained_connections_per_thread);
+            ready_threads.fetch_add(1, std::memory_order_release);
+            while(!start.load(std::memory_order_acquire)) std::this_thread::yield();
+
+            for(std::size_t iteration = 0;
+                iteration < connections_per_thread; ++iteration) {
+                socle::ossl::ssl_ptr connection(
+                    factory.new_default_tls_client(), SSL_free);
+                if(!connection) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+
+                auto* context = SSL_get_SSL_CTX(connection.get());
+                auto* identity = context
+                    ? SSL_CTX_get_ex_data(context, identity_index) : nullptr;
+                const bool known_identity =
+                    identity == &identities[0] || identity == &identities[1];
+                if(!known_identity) failures.fetch_add(1, std::memory_order_relaxed);
+
+                SSL_set_connect_state(connection.get());
+                SSL_set_tlsext_host_name(connection.get(), "concurrent.test");
+                (void)SSL_get_options(connection.get());
+                created_connections.fetch_add(1, std::memory_order_relaxed);
+
+                const bool retain_connection =
+                    iteration % 127 == 0 &&
+                    retained.size() < retained_connections_per_thread;
+                if(retain_connection) retained.push_back(std::move(connection));
+            }
+
+            for(auto const& connection : retained) {
+                auto* context = SSL_get_SSL_CTX(connection.get());
+                auto* identity = context
+                    ? SSL_CTX_get_ex_data(context, identity_index) : nullptr;
+                const bool known_identity =
+                    identity == &identities[0] || identity == &identities[1];
+                if(!known_identity) failures.fetch_add(1, std::memory_order_relaxed);
+                (void)SSL_get_verify_mode(connection.get());
+            }
+        });
+    }
+
+    while(ready_threads.load(std::memory_order_acquire) != connection_thread_count)
+        std::this_thread::yield();
+    start.store(true, std::memory_order_release);
+
+    for(std::size_t generation = 1; generation <= replacement_count; ++generation) {
+        auto replacement = make_context(generation);
+        if(!replacement ||
+           !factory.replace_def_tls_client_ctx(std::move(replacement))) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+
+    for(auto& thread : connection_threads) thread.join();
+
+    if(original_context) {
+        ASSERT_TRUE(factory.replace_def_tls_client_ctx(std::move(original_context)));
+    }
+    EXPECT_EQ(failures.load(std::memory_order_relaxed), 0U);
+    EXPECT_EQ(created_connections.load(std::memory_order_relaxed),
+              connection_thread_count * connections_per_thread);
 }
