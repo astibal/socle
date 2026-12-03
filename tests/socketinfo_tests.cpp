@@ -99,3 +99,33 @@ TEST(SocketInfoTest, CreatesReusableNonblockingUdpSocket) {
     EXPECT_NE(flags & O_NONBLOCK, 0);
     ::close(socket);
 }
+
+TEST(SocketInfoTest, PeerEndpointRejectsMissingAndNonIpPeers) {
+    EXPECT_EQ(SockOps::peer_endpoint(-1), std::nullopt);
+
+    const int unconnected = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_GE(unconnected, 0);
+    EXPECT_EQ(SockOps::peer_endpoint(unconnected), std::nullopt);
+    ::close(unconnected);
+
+    int local[2] {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_DGRAM, 0, local), 0);
+    EXPECT_EQ(SockOps::peer_endpoint(local[0]), std::nullopt);
+    ::close(local[0]);
+    ::close(local[1]);
+}
+
+TEST(SocketInfoTest, PeerEndpointUsesCanonicalIpAndPort) {
+    for(int family : {AF_INET, AF_INET6}) {
+        const int socket = ::socket(family, SOCK_DGRAM, 0);
+        ASSERT_GE(socket, 0);
+        AddressInfo peer(family, family == AF_INET ? "127.0.0.1" : "::1", 5353);
+        const int connected = ::connect(socket, reinterpret_cast<sockaddr*>(peer.as_ss()),
+                                        sizeof(sockaddr_storage));
+        EXPECT_EQ(connected, 0);
+        if(connected == 0) {
+            EXPECT_EQ(SockOps::peer_endpoint(socket), SockOps::ss_str(peer.as_ss()));
+        }
+        ::close(socket);
+    }
+}

@@ -361,3 +361,14 @@ std::string SockOps::ss_str(const sockaddr_storage *s) {
 
     return string_format("%s/%s:%d", SockOps::family_str(fa).c_str(),ip.c_str(),port);
 }
+
+std::optional<std::string> SockOps::peer_endpoint(int socket) {
+
+    sockaddr_storage peer{};
+    socklen_t size = sizeof(peer);
+    const bool connected = ::getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &size) == 0;
+    const bool ip_peer = peer.ss_family == AF_INET || peer.ss_family == AF_INET6;
+    if(!connected || !ip_peer) return std::nullopt;
+
+    return ss_str(&peer);
+}

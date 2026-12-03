@@ -47,6 +47,10 @@ struct SockOps {
     // returns sockaddr_storage in human readable string description
     static std::string ss_str(const sockaddr_storage *s);
 
+    // Return the connected peer in the same canonical format as ss_str().
+    // Missing peers and non-IP sockets have no endpoint identity.
+    static std::optional<std::string> peer_endpoint(int socket);
+
     static void socket_transparent(int fd, int family);
     static int socket_create(int family, int l4proto, int protocol, bool reuse_addr = true);
 };
