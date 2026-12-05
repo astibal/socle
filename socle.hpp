@@ -16,8 +16,6 @@
     License along with this library.
 */
 
-#define SOCLE_VERSION "0.9.32"
-#define SOCLE_DEVEL    0
 
 #include <common/socle_common.hpp>
 #include <common/base64.hpp>
