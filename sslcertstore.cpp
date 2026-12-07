@@ -1298,7 +1298,7 @@ std::optional<X509_REQ*> SSLFactory::create_csr_from(X509* cert_orig, bool self_
                     _err("SSLFactory::spoof[%X]: error obtaining certificate extension [%d] value ", serial.load(), i);
                     continue;
                 }
-                ASN1_OBJECT *obj = X509_EXTENSION_get_object(ex);
+                ASN1_OBJECT const* obj = X509_EXTENSION_get_object(ex);
                 if(!obj) {
                     _err("SSLFactory::spoof[%X]: unable to extract ASN1 object from extension [%d]", serial.load(), i);
                     continue;
@@ -1615,7 +1615,7 @@ std::string SSLFactory::print_cert(X509* x, int indent, bool add_cr) {
             continue;
         }
 
-        ASN1_OBJECT *obj = X509_EXTENSION_get_object(ex);
+        ASN1_OBJECT const* obj = X509_EXTENSION_get_object(ex);
         if(!obj) {
             s << pref << string_format("# Extension[%d] unable to extract ASN1 object from extension\n ",i);
             continue;
@@ -1700,10 +1700,14 @@ std::string SSLFactory::fingerprint(X509* cert) {
 
 std::string SSLFactory::print_ASN1_OCTET_STRING(ASN1_OCTET_STRING* ostr) {
 
-    if(not ostr or not ostr->data or ostr->length <= 0) return {};
+    // ASN.1 storage is opaque in OpenSSL 4; borrow bytes through its accessors.
+    const int length = socle::ossl::asn1_string_length(ostr);
+    if(length <= 0) return {};
 
-    auto ret = hex_print(ostr->data, ostr->length);
-    return ret;
+    auto const* bytes = ASN1_STRING_get0_data(ostr);
+    if(!bytes) return {};
+
+    return hex_print(bytes, length);
 }
 
 std::string SSLFactory::print_error() {

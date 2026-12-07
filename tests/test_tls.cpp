@@ -24,6 +24,18 @@ int add_ext(STACK_OF(X509_EXTENSION)* extensions, int nid, char* value);
 
 namespace {
 
+// Supply explicit byte lengths on both API generations, including embedded NUL.
+int set_asn1_bytes(ASN1_STRING* value, const void* data, int length) {
+
+    if(length < 0) return 0;
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+    return ASN1_STRING_set1_data(value, static_cast<const unsigned char*>(data),
+                                 static_cast<size_t>(length));
+#else
+    return ASN1_STRING_set(value, data, length);
+#endif
+}
+
 TEST(TLS_Tests, PrivilegedVirtualDtlsHandoffUsesPreparedRealSocket) {
     if(::geteuid() != 0)
         GTEST_SKIP() << "transparent DTLS socket setup requires root";
@@ -707,7 +719,7 @@ TEST(TLS_Tests, RevocationEndpointsAndOcspRequestUseCertificateExtensions) {
     const unsigned char nul_uri[] =
         {'h','t','t','p',':','/','/','c','r','l','.','e','x','a','m','p','l','e',
          '\0','.','i','n','v','a','l','i','d'};
-    ASSERT_EQ(ASN1_STRING_set(
+    ASSERT_EQ(set_asn1_bytes(
                   uri_name->d.uniformResourceIdentifier,
                   nul_uri, sizeof(nul_uri)), 1);
     ASSERT_EQ(sk_GENERAL_NAME_push(
@@ -737,7 +749,7 @@ TEST(TLS_Tests, RevocationEndpointsAndOcspRequestUseCertificateExtensions) {
     const unsigned char nul_ocsp_uri[] =
         {'h','t','t','p',':','/','/','o','c','s','p','.','e','x','a','m','p','l','e',
          '\0','.','i','n','v','a','l','i','d'};
-    ASSERT_EQ(ASN1_STRING_set(
+    ASSERT_EQ(set_asn1_bytes(
                   description->location->d.uniformResourceIdentifier,
                   nul_ocsp_uri, sizeof(nul_ocsp_uri)), 1);
     ASSERT_EQ(sk_ACCESS_DESCRIPTION_push(access, description), 1);
@@ -4495,7 +4507,7 @@ TEST(OpenSSLUtilities, AlternativeNamesRejectEmbeddedNulAndMalformedIp) {
         ASSERT_NE(name, nullptr);
         auto* value = ASN1_STRING_type_new(type == GEN_DNS ? V_ASN1_IA5STRING : V_ASN1_OCTET_STRING);
         ASSERT_NE(value, nullptr);
-        ASSERT_EQ(ASN1_STRING_set(value, data, length), 1);
+        ASSERT_EQ(set_asn1_bytes(value, data, length), 1);
         GENERAL_NAME_set0_value(name, type, value);
         ASSERT_GT(sk_GENERAL_NAME_push(names.get(), name), 0);
     };
@@ -4906,3 +4918,143 @@ TEST(TLS_Tests, DefaultClientContextReplacementIsSafeDuringConcurrentUse) {
     EXPECT_EQ(created_connections.load(std::memory_order_relaxed),
               connection_thread_count * connections_per_thread);
 }
+
+// Extraction must retain the pre-4.0 diagnostic contract while replacing API.
+TEST(OpenSSLUtilities, CommonNameKeepsFirstEntryAndExactBufferBoundaries) {
+    socle::ossl::x509_name_ptr owned_name(X509_NAME_new(), X509_NAME_free);
+    ASSERT_TRUE(owned_name);
+    auto* name = owned_name.get();
+    EXPECT_TRUE(socle::ossl::common_name(name).empty());
+    ASSERT_EQ(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+        reinterpret_cast<const unsigned char*>("abcdef"), 6, -1, 0), 1);
+    ASSERT_EQ(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+        reinterpret_cast<const unsigned char*>("second"), 6, -1, 0), 1);
+    EXPECT_EQ(socle::ossl::common_name(name), "abcdef");
+    EXPECT_EQ(socle::ossl::common_name(name, 5), "abc");
+    EXPECT_EQ(socle::ossl::common_name(name, 8), "abcdef");
+    EXPECT_TRUE(socle::ossl::common_name(name, 2).empty());
+    EXPECT_TRUE(socle::ossl::common_name(name, 1).empty());
+    EXPECT_TRUE(socle::ossl::common_name(name, 0).empty());
+    EXPECT_TRUE(socle::ossl::common_name(name, static_cast<size_t>(INT_MAX) + 1).empty());
+}
+
+// A diagnostic CN remains byte-preserving; SAN/URI validation rejects NULs separately.
+TEST(OpenSSLUtilities, CommonNameKeepsRawEncodingAndStopsAtEmbeddedNul) {
+    socle::ossl::x509_name_ptr owned_name(X509_NAME_new(), X509_NAME_free);
+    ASSERT_TRUE(owned_name);
+    auto* name = owned_name.get();
+    const unsigned char value[] = {'a', 0xc3, 0xa9, 0, 'z'};
+    ASSERT_EQ(X509_NAME_add_entry_by_txt(name, "CN", V_ASN1_UTF8STRING,
+        value, sizeof(value), -1, 0), 1);
+    EXPECT_EQ(socle::ossl::common_name(name), std::string("a\xc3\xa9", 3));
+    EXPECT_EQ(socle::ossl::common_name(name, 4), std::string("a\xc3", 2));
+}
+
+// Validate byte counts independent of C-string termination on every supported TLS library.
+TEST(OpenSSLUtilities, Asn1LengthHandlesNullEmptyAndBinaryValues) {
+    EXPECT_EQ(socle::ossl::asn1_string_length(nullptr), -1);
+    std::unique_ptr<ASN1_STRING, decltype(&ASN1_STRING_free)> value(
+        ASN1_STRING_new(), ASN1_STRING_free);
+    ASSERT_TRUE(value);
+    EXPECT_EQ(socle::ossl::asn1_string_length(value.get()), 0);
+    const unsigned char bytes[] = {'a', 0, 'b'};
+    ASSERT_EQ(set_asn1_bytes(value.get(), bytes, sizeof(bytes)), 1);
+    EXPECT_EQ(socle::ossl::asn1_string_length(value.get()), 3);
+}
+namespace {
+
+struct CertificateIdentityCase {
+    const char* name;
+    const char* common_name;
+    const char* san;
+    const char* reference;
+    bool matches;
+    bool nul_in_san = false;
+};
+
+class CertificateIdentity : public ::testing::TestWithParam<CertificateIdentityCase> {};
+
+// Exercise the real post-handshake checks, including independent identity
+// failure when the caller has already recorded a tolerated issuer failure.
+TEST_P(CertificateIdentity, ChecksNegotiatedCertificate) {
+
+    auto const& sample = GetParam();
+    auto key = make_rsa_key();
+    ASSERT_TRUE(key);
+    auto certificate = make_certificate(key.get(), 6201, sample.common_name);
+    ASSERT_TRUE(certificate);
+
+    if(sample.nul_in_san) {
+        socle::ossl::general_names_ptr names(sk_GENERAL_NAME_new_null(), GENERAL_NAMES_free);
+        std::unique_ptr<GENERAL_NAME, decltype(&GENERAL_NAME_free)> entry(
+            GENERAL_NAME_new(), GENERAL_NAME_free);
+        ASSERT_TRUE(names);
+        ASSERT_TRUE(entry);
+        ASN1_IA5STRING* dns = ASN1_IA5STRING_new();
+        ASSERT_NE(dns, nullptr);
+        GENERAL_NAME_set0_value(entry.get(), GEN_DNS, dns);
+        const char bytes[] = "safe.example\0.attacker.example";
+        ASSERT_EQ(set_asn1_bytes(dns, bytes, sizeof(bytes) - 1), 1);
+        ASSERT_GT(sk_GENERAL_NAME_push(names.get(), entry.get()), 0);
+        entry.release(); // ownership moves into GENERAL_NAMES only after push
+        ASSERT_EQ(X509_add1_ext_i2d(certificate.get(), NID_subject_alt_name,
+                                   names.get(), 0, X509V3_ADD_DEFAULT), 1);
+    } else if(sample.san) {
+        ASSERT_TRUE(add_certificate_extension(certificate.get(), NID_subject_alt_name, sample.san));
+    }
+
+    ASSERT_GT(X509_sign(certificate.get(), key.get(), EVP_sha256()), 0);
+    socle::ossl::ssl_ctx_ptr client_context(SSL_CTX_new(TLS_method()), SSL_CTX_free);
+    socle::ossl::ssl_ctx_ptr server_context(SSL_CTX_new(TLS_method()), SSL_CTX_free);
+    ASSERT_TRUE(client_context);
+    ASSERT_TRUE(server_context);
+    // Chain policy is covered separately; this fixture isolates reference identity.
+    SSL_CTX_set_verify(client_context.get(), SSL_VERIFY_NONE, nullptr);
+    ASSERT_EQ(SSL_CTX_use_certificate(server_context.get(), certificate.get()), 1);
+    ASSERT_EQ(SSL_CTX_use_PrivateKey(server_context.get(), key.get()), 1);
+
+    auto base_tls = make_memory_tls_pair(client_context.get(), server_context.get());
+    ASSERT_TRUE(base_tls.client);
+    ASSERT_TRUE(base_tls.server);
+    SSLCom_Buddy connection;
+    connection.test_take_ssl(base_tls.client.release());
+    connection.verify_reset(SSLCom::verify_status_t::VRF_OK);
+    EXPECT_EQ(connection.test_check_cert(sample.reference), sample.matches);
+    EXPECT_EQ(connection.verify_bitcheck(SSLCom::verify_status_t::VRF_HOSTNAME_FAILED),
+              !sample.matches);
+
+    auto mitm_tls = make_memory_tls_pair(client_context.get(), server_context.get());
+    ASSERT_TRUE(mitm_tls.client);
+    ASSERT_TRUE(mitm_tls.server);
+    SSLMitmCom_Buddy upstream;
+    SSLMitmCom_Buddy downstream;
+    upstream.peer(&downstream);
+    downstream.peer(&upstream);
+    upstream.test_take_ssl(mitm_tls.client.release());
+    upstream.verify_reset(SSLCom::verify_status_t::VRF_UNKNOWN_ISSUER);
+    upstream.test_sni(sample.reference);
+    upstream.test_peer_sni_shortcut(true);
+    ASSERT_TRUE(upstream.check_cert(nullptr));
+    EXPECT_TRUE(upstream.verify_bitcheck(SSLCom::verify_status_t::VRF_UNKNOWN_ISSUER));
+    EXPECT_EQ(upstream.verify_bitcheck(SSLCom::verify_status_t::VRF_HOSTNAME_FAILED),
+              !sample.matches);
+}
+
+INSTANTIATE_TEST_SUITE_P(Crypto, CertificateIdentity, ::testing::Values(
+    CertificateIdentityCase{"DnsCaseInsensitive", "unused", "DNS:MiXeD.example", "mixed.EXAMPLE", true},
+    CertificateIdentityCase{"SanOverridesCn", "safe.example", "DNS:other.example", "safe.example", false},
+    CertificateIdentityCase{"CnFallback", "safe.example", nullptr, "safe.example", true},
+    CertificateIdentityCase{"WildcardOneLabel", "unused", "DNS:*.example.test", "a.example.test", true},
+    CertificateIdentityCase{"WildcardNoApex", "unused", "DNS:*.example.test", "example.test", false},
+    CertificateIdentityCase{"WildcardNoTwoLabels", "unused", "DNS:*.example.test", "a.b.example.test", false},
+    CertificateIdentityCase{"IdnaALabel", "unused", "DNS:xn--bcher-kva.example", "xn--bcher-kva.example", true},
+    CertificateIdentityCase{"NoImplicitIdnaConversion", "unused", "DNS:xn--bcher-kva.example", "b\xc3\xbc" "cher.example", false},
+    CertificateIdentityCase{"Ipv4San", "unused", "IP:192.0.2.81", "192.0.2.81", true},
+    CertificateIdentityCase{"Ipv4Mismatch", "unused", "IP:192.0.2.81", "192.0.2.82", false},
+    CertificateIdentityCase{"Ipv6EquivalentText", "unused", "IP:2001:db8::1", "2001:0db8:0:0:0:0:0:1", true},
+    CertificateIdentityCase{"NumericDnsIsNotIp", "unused", "DNS:192.0.2.81", "192.0.2.81", false},
+    CertificateIdentityCase{"NumericCnIsNotIp", "192.0.2.81", nullptr, "192.0.2.81", false},
+    CertificateIdentityCase{"EmbeddedNulSan", "unused", nullptr, "safe.example", false, true}),
+    [](const ::testing::TestParamInfo<CertificateIdentityCase>& info) { return info.param.name; });
+
+} // namespace

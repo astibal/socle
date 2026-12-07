@@ -9,6 +9,7 @@
 #include <string_view>
 #include <arpa/inet.h>
 #include <array>
+#include <algorithm>
 #include <ctime>
 #include <climits>
 #include <limits>
@@ -181,13 +182,48 @@ inline std::string time_text_full(ASN1_TIME const* value) {
     return output.str();
 }
 
-// The buffer size is explicit so legacy callers retain their truncation policy.
+// Keep existing signed-length callers safe when OpenSSL 4.1 returns size_t.
+// A null or unrepresentable string is invalid, rather than a truncated length.
+inline int asn1_string_length(ASN1_STRING const* value) {
+
+    if(!value) return -1;
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+    const auto length = ASN1_STRING_get_length(value);
+
+    if(length > static_cast<size_t>(INT_MAX)) return -1;
+    return static_cast<int>(length);
+#else
+    return ASN1_STRING_length(value);
+#endif
+}
+
+// Preserve the first CN's raw bytes, embedded-NUL handling and legacy buffer
+// limit. This is diagnostic extraction, not hostname validation or UTF-8 conversion.
 inline std::string common_name(X509_NAME const* name, size_t buffer_size = 512) {
-    if(!name || buffer_size < 2 || buffer_size > static_cast<size_t>(INT_MAX)) return {};
-    std::vector<char> value(buffer_size, 0);
-    return X509_NAME_get_text_by_NID(name, NID_commonName, value.data(),
-                                    static_cast<int>(buffer_size - 1)) < 0
-           ? std::string{} : std::string(value.data());
+
+    const bool valid_buffer = buffer_size >= 2 && buffer_size <= static_cast<size_t>(INT_MAX);
+
+    if(!name || !valid_buffer) return {};
+    const int index = X509_NAME_get_index_by_NID(name, NID_commonName, -1);
+
+    if(index < 0) return {};
+    auto const* entry = X509_NAME_get_entry(name, index);
+
+    if(!entry) return {};
+    auto const* value = X509_NAME_ENTRY_get_data(entry);
+    const int length = asn1_string_length(value);
+
+    if(length <= 0) return {};
+    auto const* bytes = ASN1_STRING_get0_data(value);
+
+    if(!bytes) return {};
+    // The old call received buffer_size - 1 and reserved one more byte for NUL.
+    const auto count = std::min(static_cast<size_t>(length), buffer_size - 2);
+    std::string result(reinterpret_cast<char const*>(bytes), count);
+    const auto terminator = result.find('\0');
+
+    if(terminator != std::string::npos) result.resize(terminator);
+    return result;
 }
 
 inline std::string name_oneline(X509_NAME const* name, size_t buffer_size = 512) {
@@ -337,7 +373,7 @@ inline alternative_names_result alternative_names(
             if(name->type == GEN_DNS) {
                 auto const* value = name->d.dNSName;
                 if(!value) continue;
-                auto size = ASN1_STRING_length(value);
+                auto size = asn1_string_length(value);
                 auto const* bytes = ASN1_STRING_get0_data(value);
                 bool valid = bytes && size > 0;
                 for(int j = 0; valid && j < size; ++j)
@@ -347,7 +383,7 @@ inline alternative_names_result alternative_names(
             } else if(name->type == GEN_IPADD) {
                 auto const* value = name->d.iPAddress;
                 if(!value) continue;
-                auto size = ASN1_STRING_length(value);
+                auto size = asn1_string_length(value);
                 auto const* bytes = ASN1_STRING_get0_data(value);
                 if(!bytes || (size != 4 && size != 16)) continue;
                 std::array<char, INET6_ADDRSTRLEN> address{};

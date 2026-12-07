@@ -355,7 +355,7 @@ namespace inet {
 #else
                         const auto* data = ASN1_STRING_data(asn1_str);
 #endif
-                        const int length = ASN1_STRING_length(asn1_str);
+                        const int length = socle::ossl::asn1_string_length(asn1_str);
                         if(valid_revocation_uri(data, length)) {
                             list.emplace_back(
                                 reinterpret_cast<const char*>(data),
@@ -458,7 +458,7 @@ namespace inet {
                 const ASN1_IA5STRING* uri =
                     description->location->d.uniformResourceIdentifier;
                 const auto* data = uri ? ASN1_STRING_get0_data(uri) : nullptr;
-                const int length = uri ? ASN1_STRING_length(uri) : 0;
+                const int length = uri ? socle::ossl::asn1_string_length(uri) : 0;
                 if(valid_revocation_uri(data, length)) {
                     list.emplace_back(
                         reinterpret_cast<const char*>(data),
