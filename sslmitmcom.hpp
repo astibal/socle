@@ -27,6 +27,7 @@ struct SpoofOptions {
     std::string sni;
     bool self_signed = false; // set to true if we should deliberately make a mistake
     std::vector<std::string> sans;
+    SSLFactory::ServerKey server_key = SSLFactory::ServerKey::standard;
 };
 
 

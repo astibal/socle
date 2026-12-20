@@ -125,6 +125,15 @@ bool SSLFactory::load_from_files() {
         return false;
     }
 
+    // A replacement may change the leaf key without changing its curve.
+    cert_mitm_cache_.clear();
+    def_sr_key_ec256 = load_ec_key(
+        config.native_sr_cert_ec256, config.native_sr_key_ec256,
+        config_t::SR_CERTF_EC256, config_t::SR_KEYF_EC256, NID_X9_62_prime256v1);
+    def_sr_key_ec384 = load_ec_key(
+        config.native_sr_cert_ec384, config.native_sr_key_ec384,
+        config_t::SR_CERTF_EC384, config_t::SR_KEYF_EC384, NID_secp384r1);
+
     if(not load_def_po_cert()) {
         _war("SSLFactory::load: error loading portal certificate keypair");
     }
@@ -465,6 +474,94 @@ bool SSLFactory::load_def_po_cert() {
     return true;
 }
 
+EVP_PKEY* SSLFactory::server_key(ServerKey key) const {
+    switch(key) {
+        case ServerKey::standard: return def_sr_key;
+        case ServerKey::ec256:    return def_sr_key_ec256.get();
+        case ServerKey::ec384:    return def_sr_key_ec384.get();
+    }
+
+    return nullptr;
+}
+
+SSLFactory::ServerKey SSLFactory::select_server_key(X509* peer_cert) const {
+    // Match the leaf public key. Its curve is independent of both the CA
+    // signature and the ephemeral group negotiated by the TLS handshake.
+    auto* peer_key = peer_cert ? X509_get0_pubkey(peer_cert) : nullptr;
+
+    if(!peer_key || EVP_PKEY_base_id(peer_key) != EVP_PKEY_EC) return ServerKey::standard;
+
+    for(auto candidate : {ServerKey::ec256, ServerKey::ec384}) {
+        auto* local = server_key(candidate);
+
+        if(!local) continue;
+
+#ifdef USE_OPENSSL300
+        const int match = EVP_PKEY_parameters_eq(peer_key, local);
+#else
+        const int match = EVP_PKEY_cmp_parameters(peer_key, local);
+#endif
+
+        if(match == 1) return candidate;
+    }
+
+    return ServerKey::standard;
+}
+
+socle::ossl::pkey_ptr SSLFactory::load_ec_key(
+        const std::optional<std::string>& native_cert, const std::optional<std::string>& native_key,
+        const char* cert_name, const char* key_name, int curve) {
+    auto const& log = get_log();
+    socle::ossl::pkey_ptr key(nullptr, EVP_PKEY_free);
+    const auto cert_path = certs_path() + cert_name;
+    const auto key_path = certs_path() + key_name;
+
+    // Optional pairs must come from a single source. Never combine an
+    // archive entry with an old file left over from a directory install.
+    const bool native = config.native_sr_key || native_cert || native_key;
+
+    if(native && !native_cert && !native_key) return key;
+
+    if(native && (!native_cert || !native_key)) {
+        log.event(WAR, "SSLFactory: incomplete archive pair for %s", cert_name);
+        return key;
+    }
+
+    auto cert_file = raw::file(open_pem(native_cert, cert_path));
+    const bool cert_missing = !cert_file.value && errno == ENOENT;
+    auto key_file = raw::file(open_pem(native_key, key_path));
+    const bool key_missing = !key_file.value && errno == ENOENT;
+
+    if(cert_missing && key_missing) return key;
+
+    if(!cert_file.value || !key_file.value) {
+        log.event(WAR, "SSLFactory: incomplete or unreadable pair for %s", cert_name);
+        return key;
+    }
+
+    // Only the key is needed after validating the provisioned certificate.
+    socle::ossl::x509_ptr cert(PEM_read_X509(cert_file.value, nullptr, nullptr, nullptr), X509_free);
+    key.reset(PEM_read_PrivateKey(key_file.value, nullptr, nullptr, (void*)certs_password().c_str()));
+    const bool ec = key && EVP_PKEY_base_id(key.get()) == EVP_PKEY_EC;
+
+#ifdef USE_OPENSSL300
+    char group[80]{};
+    const bool named = ec && EVP_PKEY_get_group_name(key.get(), group, sizeof(group), nullptr) == 1;
+    const bool expected = named && OBJ_txt2nid(group) == curve;
+#else
+    const auto* group = ec ? EC_KEY_get0_group(EVP_PKEY_get0_EC_KEY(key.get())) : nullptr;
+    const bool expected = group && EC_GROUP_get_curve_name(group) == curve;
+#endif
+
+    if(!expected || !cert || X509_check_private_key(cert.get(), key.get()) != 1) {
+        log.event(WAR, "SSLFactory: ignoring invalid or mismatched pair for %s", cert_name);
+        ERR_clear_error();
+        key.reset();
+    }
+
+    return key;
+}
+
 bool SSLFactory::load_def_sr_cert() {
 
     auto const& log = get_log();
@@ -588,6 +685,28 @@ SSL* SSLFactory::new_default_tls_client() {
     return def_cl_ctx ? SSL_new(def_cl_ctx) : nullptr;
 }
 
+std::shared_ptr<const socle::dupe::Profile> SSLFactory::client_offer(SSL_CTX* context) {
+    // The calling SSL retains its context even across a concurrent CT reload.
+    // Avoid holding the factory lock while OpenSSL generates the first flight.
+    {
+        auto guard = std::scoped_lock(lock());
+
+        if(context == def_cl_ctx && default_offer_) return default_offer_;
+    }
+
+    auto profile = std::make_shared<const socle::dupe::Profile>(socle::dupe::local_offer(context));
+    auto guard = std::scoped_lock(lock());
+
+    // Another connection may have published the offer while we were unlocked.
+    if(context == def_cl_ctx) {
+        if(default_offer_) return default_offer_;
+
+        default_offer_ = profile;
+    }
+
+    return profile;
+}
+
 socle::ossl::ssl_ctx_ptr SSLFactory::make_client_ctx(std::string const& ctlog_file) {
     auto* candidate_store = CTLOG_STORE_new();
     if(!candidate_store) return {nullptr, SSL_CTX_free};
@@ -629,6 +748,7 @@ bool SSLFactory::replace_def_tls_client_ctx(socle::ossl::ssl_ctx_ptr replacement
     {
         auto lock_ = std::scoped_lock(lock());
         previous.reset(std::exchange(def_cl_ctx, replacement.release()));
+        default_offer_.reset();
         is_ct_available(true);
     }
     return true;
@@ -895,6 +1015,7 @@ SSLFactory& SSLFactory::init () {
         exit(3);
     }
 
+    fac.default_offer_.reset();
     fac.def_cl_ctx = fac.client_ctx_setup();
     fac.def_dtls_cl_ctx = fac.client_dtls_ctx_setup();
 
@@ -953,6 +1074,9 @@ void SSLFactory::destroy() {
         X509_free(def_sr_cert);
         def_sr_cert = nullptr;
     }
+    def_sr_key_ec256.reset();
+    def_sr_key_ec384.reset();
+
     if(def_sr_key) {
         _deb("SSLFactory::destroy: def_sr_key");
 
@@ -969,6 +1093,7 @@ void SSLFactory::destroy() {
             ctx = nullptr;
         }
     };
+    default_offer_.reset();
     free_ctx(def_cl_ctx);
     free_ctx(def_dtls_cl_ctx);
     free_ctx(def_sr_ctx);
@@ -1060,6 +1185,11 @@ std::string SSLFactory::make_store_key(X509* cert_orig, const SpoofOptions& spo)
     store_key.append(subject);
     store_key.append("+cert:").append(cert_fingerprint);
 
+    // Keep the historical key unchanged for the default identity.
+    if(spo.server_key == ServerKey::ec256) store_key.append("+key:ec256");
+
+    if(spo.server_key == ServerKey::ec384) store_key.append("+key:ec384");
+
     if(spo.self_signed) {
         store_key.append("+self_signed");
     }
@@ -1104,6 +1234,11 @@ std::string SSLFactory::make_store_key(X509* cert_orig, const SpoofOptions& spo)
     store_key.append("subj:");
     store_key.append(subject);
     store_key.append("+cert:").append(cert_fingerprint);
+
+    // Keep the historical key unchanged for the default identity.
+    if(spo.server_key == ServerKey::ec256) store_key.append("+key:ec256");
+
+    if(spo.server_key == ServerKey::ec384) store_key.append("+key:ec384");
 
     if(spo.self_signed) {
         store_key.append("+self_signed");
@@ -1390,7 +1525,9 @@ bool SSLFactory::validate_spoof_requirements(X509 const* cert, X509_NAME const* 
     return true;
 }
 
-std::optional<CertificateChainCtx> SSLFactory::spoof(X509* cert_orig, bool self_sign, std::vector<std::string>* additional_sans) {
+std::optional<CertificateChainCtx> SSLFactory::spoof(
+        X509* cert_orig, bool self_sign, std::vector<std::string>* additional_sans, ServerKey key) {
+    auto* leaf_key = server_key(key);
 
     auto const& log = get_log();
 
@@ -1401,7 +1538,7 @@ std::optional<CertificateChainCtx> SSLFactory::spoof(X509* cert_orig, bool self_
     });
     auto* name = cert_orig ? X509_get_subject_name(cert_orig) : nullptr;
     auto* issuer_name = ca_cert ? X509_get_subject_name(ca_cert) : nullptr;
-    if(not validate_spoof_requirements(cert, name, issuer_name, def_sr_key)) {
+    if(not validate_spoof_requirements(cert, name, issuer_name, leaf_key)) {
         return std::nullopt;
     }
 
@@ -1425,7 +1562,7 @@ std::optional<CertificateChainCtx> SSLFactory::spoof(X509* cert_orig, bool self_
         
     }
     // set public key in the certificate 
-    if ((X509_set_pubkey(cert, def_sr_key)) != 1) {
+    if ((X509_set_pubkey(cert, leaf_key)) != 1) {
         _err("SSLFactory::spoof[%X]: error setting public key of the certificate", serial.load());
         return std::nullopt;
     }
@@ -1486,7 +1623,7 @@ std::optional<CertificateChainCtx> SSLFactory::spoof(X509* cert_orig, bool self_
     EVP_PKEY* sign_key = ca_key;
     if(self_sign) {
       X509_set_issuer_name(cert, X509_get_subject_name(cert));
-      sign_key = def_sr_key;
+      sign_key = leaf_key;
     }
 
 
@@ -1496,7 +1633,7 @@ std::optional<CertificateChainCtx> SSLFactory::spoof(X509* cert_orig, bool self_
         return std::nullopt;
     }
 
-    auto result = CertificateChainCtx(def_sr_key, cert);
+    auto result = CertificateChainCtx(leaf_key, cert);
     cert = nullptr;
     return result;
 }

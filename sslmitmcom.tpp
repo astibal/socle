@@ -66,6 +66,13 @@ bool baseSSLMitmCom<SSLProto>::check_cert(const char* peer_name) {
         
         SpoofOptions spo;
         spo.sni = client_sni;
+
+        // Only generated identities use this hint. Custom certificates
+        // selected by SNI or destination address still take precedence.
+        if(this->dupe_active()) {
+            spo.server_key = this->factory()->select_server_key(cert);
+        }
+
         auto add_client_sni = [&]() {
             if(client_sni.empty()) return;
             const bool sni_is_ip = inet::is_ipv4_address(client_sni) ||
@@ -286,7 +293,7 @@ bool baseSSLMitmCom<SSLProto>::use_cert_mitm(X509 *cert_orig, SpoofOptions &spo)
 
         _dia("SSLMitmCom::use_cert_mitm: NOT found '%s'", store_key.c_str());
 
-        auto spoof_ret = this->factory()->spoof(cert_orig, spo.self_signed, &spo.sans);
+        auto spoof_ret = this->factory()->spoof(cert_orig, spo.self_signed, &spo.sans, spo.server_key);
         if(not spoof_ret.has_value()) {
             _war("SSLMitmCom::use_cert_mitm: factory failed to spoof '%s' - default will be used", store_key.c_str());
             return false;

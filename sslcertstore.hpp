@@ -36,6 +36,7 @@
 #include <sslcertval.hpp>
 #include <socle_size.hpp>
 #include <ossl_util.hpp>
+#include <dupe.hpp>
 
 #include <regex>
 #include <thread>
@@ -64,6 +65,11 @@ struct session_holder {
     virtual ~session_holder() { if(ptr) SSL_SESSION_free(ptr); }
     
     std::atomic_uint32_t cnt_loaded {0};
+
+    // Local offer identity changes on SSL_CTX replacement, even if the
+    // replacement has the same algorithms. Never move a session between them.
+    std::shared_ptr<const socle::dupe::Profile> local_offer;
+    std::string peer_signature;
 };
 
 struct SpoofOptions;
@@ -233,11 +239,18 @@ struct SSLFactorySizing {
 class SSLFactory : public SSLFactorySizing {
 
 public:
+    // Select a locally managed leaf key. This does not select the issuing CA.
+    enum class ServerKey { standard, ec256, ec384 };
+
     struct config_t {
         constexpr static const char* CL_CERTF = "cl-cert.pem";
         constexpr static const char* CL_KEYF = "cl-key.pem";
         constexpr static const char* SR_CERTF = "srv-cert.pem";
         constexpr static const char* SR_KEYF = "srv-key.pem";
+        constexpr static const char* SR_CERTF_EC256 = "srv-cert-ec256.pem";
+        constexpr static const char* SR_KEYF_EC256 = "srv-key-ec256.pem";
+        constexpr static const char* SR_CERTF_EC384 = "srv-cert-ec384.pem";
+        constexpr static const char* SR_KEYF_EC384 = "srv-key-ec384.pem";
 
         constexpr static const char* PO_CERTF = "portal-cert.pem";
         constexpr static const char* PO_KEYF = "portal-key.pem";
@@ -266,6 +279,10 @@ public:
         std::optional<std::string> native_ca_key;
         std::optional<std::string> native_sr_cert;
         std::optional<std::string> native_sr_key;
+        std::optional<std::string> native_sr_cert_ec256;
+        std::optional<std::string> native_sr_key_ec256;
+        std::optional<std::string> native_sr_cert_ec384;
+        std::optional<std::string> native_sr_key_ec384;
         std::optional<std::string> native_cl_cert;
         std::optional<std::string> native_cl_key;
         std::optional<std::string> native_po_cert;
@@ -362,11 +379,20 @@ private:
     
     X509*     def_sr_cert = nullptr; // default server certificate
     EVP_PKEY* def_sr_key = nullptr;  // default server key
+    socle::ossl::pkey_ptr def_sr_key_ec256{nullptr, EVP_PKEY_free};
+    socle::ossl::pkey_ptr def_sr_key_ec384{nullptr, EVP_PKEY_free};
+
+    socle::ossl::pkey_ptr load_ec_key(
+            const std::optional<std::string>& native_cert, const std::optional<std::string>& native_key,
+            const char* cert_name, const char* key_name, int curve);
+    EVP_PKEY* server_key(ServerKey key) const;
+
     SSL_CTX*  def_sr_ctx = nullptr;  // default server ctx
     SSL_CTX*  def_dtls_sr_ctx = nullptr;  // default server ctx for DTLS
     
     X509*     def_cl_cert = nullptr;  // default client certificate
     EVP_PKEY* def_cl_key = nullptr;   // default client key
+    std::shared_ptr<const socle::dupe::Profile> default_offer_;
     SSL_CTX*  def_cl_ctx = nullptr;   // default client ctx
     SSL_CTX*  def_dtls_cl_ctx = nullptr;   // default client ctx for DTLS
 
@@ -424,6 +450,7 @@ public:
 
     SSL_CTX* client_ctx_setup(const char* ciphers = nullptr);
     SSL* new_default_tls_client();
+    std::shared_ptr<const socle::dupe::Profile> client_offer(SSL_CTX* context);
     socle::ossl::ssl_ctx_ptr make_client_ctx(std::string const& ctlog_file);
     bool replace_def_tls_client_ctx(socle::ossl::ssl_ctx_ptr replacement);
     SSL_CTX* server_ctx_setup(EVP_PKEY* priv = nullptr, X509* cert = nullptr, const char* ciphers = nullptr);
@@ -484,9 +511,13 @@ public:
     // create CSR from original certificate
     std::optional<X509_REQ*> create_csr_from(X509* cert_orig, bool self_sign=false, std::vector<std::string>* additional_sans=nullptr);
 
-    // our killer feature here
+    bool has_server_key(ServerKey key) const { return server_key(key) != nullptr; }
+    ServerKey select_server_key(X509* peer_cert) const;
+
     [[nodiscard]] // discarding result will leak memory
-    std::optional<CertificateChainCtx> spoof(X509* cert_orig, bool self_sign=false, std::vector<std::string>* additional_sans=nullptr);
+    std::optional<CertificateChainCtx> spoof(
+        X509* cert_orig, bool self_sign = false, std::vector<std::string>* additional_sans = nullptr,
+        ServerKey key = ServerKey::standard);
     bool validate_spoof_requirements(X509 const* cert, X509_NAME const* cert_name, X509_NAME const* issuer_name, EVP_PKEY const* pkey) const;
      
     static int convert_ASN1TIME(const ASN1_TIME*, char*, size_t);

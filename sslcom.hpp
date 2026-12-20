@@ -155,6 +155,7 @@ struct SSLComOptions {
     // Certificate Transparency support
     bool ct_enable = true;
     bool alpn_block = false;
+    bool dupe = false;  // Restrict the upstream offer on this connection.
     bool no_fallback_bypass = false;
     int client_hello_timeout = 3000; // milliseconds
     int handshake_timeout = 10000;   // milliseconds, until TLS READY
@@ -290,6 +291,32 @@ private:
 
     // Allocate an override only for an explicitly configured handshake.
     std::unique_ptr<std::string> upstream_cipher_list_;
+
+    // Created only after the start hook and only for aligned upstream sessions.
+    struct AlignedSession {
+        std::shared_ptr<const socle::dupe::Profile> local_offer;
+        std::string fingerprint;
+        std::string signature;
+    };
+    std::unique_ptr<AlignedSession> aligned_session_;
+
+    // Both lookup and post-handshake ticket rotation must use the same key.
+    bool append_session_policy(std::string& key) const {
+        key.append("|policy:").append(session_policy_fingerprint(opt));
+
+        if(is_server() || !dupe_active()) return true;
+
+        if(!aligned_session_) return false;
+
+        key.append("|align:").append(aligned_session_->fingerprint);
+        return true;
+    }
+
+    const char* cached_signature() const {
+        if(!aligned_session_ || aligned_session_->signature.empty()) return nullptr;
+
+        return aligned_session_->signature.c_str();
+    }
 
     socle::ProtocolHookResult dispatch_tls_hook(
         typename TlsHookState::Invocation& invocation,
@@ -517,6 +544,10 @@ protected:
     
     bool sslcom_peer_hello_received_ = false;
     buffer sslcom_peer_hello_buffer;
+
+    bool dupe_active() const {
+        return opt.dupe && sslcom_peer_hello_buffer.size() != 0 && l4_proto() == SOCK_STREAM;
+    }
 
     buffer sslcom_server_hello_buffer;
 

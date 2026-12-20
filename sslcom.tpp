@@ -2349,6 +2349,7 @@ void baseSSLCom<L4Proto>::init_client() {
 
     // ClientHello precedes SSL initialization; keep its recorded decision.
     tls_hooks_.start = {};
+    aligned_session_.reset();
 
     tls_proto_role_ = socle::TlsProtoRole::client;
     record_tls_state(socle::TlsProtoState::initializing);
@@ -2435,10 +2436,10 @@ void baseSSLCom<L4Proto>::init_client() {
 #endif
     }
     
+    // Aligned connections look up their ticket after the final offer is known.
     if(opt.right.no_tickets) {
-        SSL_set_options(sslcom_ssl,SSL_OP_NO_TICKET);
-    }
-    else {
+        SSL_set_options(sslcom_ssl, SSL_OP_NO_TICKET);
+    } else if(!dupe_active()) {
         load_session_if_needed();
     }
     
@@ -2457,6 +2458,7 @@ void baseSSLCom<L4Proto>::init_server() {
 
     // ClientHello precedes SSL initialization; keep its recorded decision.
     tls_hooks_.start = {};
+    aligned_session_.reset();
 
     tls_proto_role_ = socle::TlsProtoRole::server;
     record_tls_state(socle::TlsProtoState::initializing);
@@ -2570,9 +2572,19 @@ void baseSSLCom<L4Proto>::init_server() {
 #endif
     }
 
+    // Delayed accept runs after the upstream handshake. Read its selection
+    // directly while both peers are alive. Never alter the shared SSL_CTX.
+    auto* origin = dynamic_cast<baseSSLCom*>(peer());
+    const bool match_origin = origin && origin->dupe_active();
+
     if(opt.left.kex_dh) {
 #ifdef USE_OPENSSL300
-        SSL_set1_groups_list(sslcom_ssl, "X25519:P-521:P-384:P-256:ffdhe2048");
+        // Ordinary connections inherit the group policy of their SSL_CTX.
+        if(match_origin && !socle::dupe::apply_server_groups(sslcom_ssl, origin->get_SSL())) {
+            _err("SSLCom::init_server: cannot apply the TLS group policy");
+            fail_server_initialization();
+            return;
+        }
 #else
                 // ok, use DH, in that case select 
                 if(sslcom_ecdh == nullptr) {
@@ -2585,13 +2597,31 @@ void baseSSLCom<L4Proto>::init_server() {
 #endif
     }
 
-    if (not sslcom_pref_ctx and (sslcom_pref_cert && sslcom_pref_key)) {
+    // A custom SSL_CTX can contain an inherited default RSA identity in
+    // addition to its EC pair. Keep only the selected leaf on this SSL,
+    // including the configured issuer chain from the untouched context.
+    const bool have_pair = sslcom_pref_cert && sslcom_pref_key;
+    const bool pin_identity = match_origin && have_pair;
+    STACK_OF(X509)* issuers = nullptr;
+
+    if(pin_identity) {
+        if(sslcom_pref_ctx && SSL_CTX_get0_chain_certs(sslcom_pref_ctx, &issuers) != 1) {
+            _err("SSLCom::init_server: cannot retrieve custom certificate chain");
+            fail_server_initialization();
+            return;
+        }
+
+        SSL_certs_clear(sslcom_ssl);
+    }
+
+    if(have_pair && (!sslcom_pref_ctx || pin_identity)) {
 
         _deb("SSLCom::init_server[%x]: loading preferred cert and key", this);
 
         if(SSL_use_certificate(sslcom_ssl, sslcom_pref_cert) != 1 ||
            SSL_use_PrivateKey(sslcom_ssl, sslcom_pref_key) != 1 ||
-           SSL_check_private_key(sslcom_ssl) != 1) {
+           SSL_check_private_key(sslcom_ssl) != 1 ||
+           (issuers && SSL_set1_chain(sslcom_ssl, issuers) != 1)) {
             const auto err = ERR_get_error();
             _err("cannot apply preferred TLS server certificate identity: %s",
                  socle::ossl::error_text(err).c_str());
@@ -2616,7 +2646,14 @@ void baseSSLCom<L4Proto>::init_server() {
 
     is_server(true);
 
-    if(opt.left.no_tickets) {
+    if(match_origin && !socle::dupe::apply_upstream_selection(
+            sslcom_ssl, origin->get_SSL(), origin->cached_signature())) {
+        _err("SSLCom::init_server: cannot apply upstream TLS selection on client side");
+        fail_server_initialization();
+        return;
+    }
+
+    if(opt.left.no_tickets || match_origin) {
         SSL_set_session(sslcom_ssl, nullptr);
         SSL_set_options(sslcom_ssl,SSL_OP_NO_TICKET);
     } else {
@@ -3480,7 +3517,8 @@ bool baseSSLCom<L4Proto>::store_session_if_needed() {
             key.append(owner_cx()->host()).push_back(':');
             key.append(owner_cx()->port());
         }
-        key.append("|policy:").append(session_policy_fingerprint(opt));
+
+        if(!append_session_policy(key)) return false;
 
         const bool connection_reused = SSL_session_reused(sslcom_ssl) == 1;
         const bool callback_session = sslcom_callback_session != nullptr;
@@ -3544,6 +3582,16 @@ bool baseSSLCom<L4Proto>::store_session_if_needed() {
                         if(!callback_session && SSL_SESSION_up_ref(session) != 1)
                             return false;
                         auto ns = new session_holder(session);
+
+                        // A TLS 1.3 renewal carries forward the authentication
+                        // scheme from the full handshake that issued the ticket.
+                        if(aligned_session_) {
+                            ns->local_offer = aligned_session_->local_offer;
+
+                            if(const auto* scheme = socle::dupe::peer_signature(sslcom_ssl, cached_signature())) {
+                                ns->peer_signature = scheme;
+                            }
+                        }
 
                         factory()->session_cache().set(key, ns);
                         _dia("right ticketing: key %s: keying material stored, cache size = %d", key.c_str(),
@@ -3632,12 +3680,27 @@ bool baseSSLCom<L4Proto>::load_session_if_needed() {
             key.append(owner_cx()->host()).push_back(':');
             key.append(owner_cx()->port());
         }
-        key.append("|policy:").append(session_policy_fingerprint(opt));
+
+        if(!append_session_policy(key)) return false;
 
         auto h = factory()->session_cache().get(key);
         
         if(h != nullptr) {
             _dia("ticketing: key %s:target server TLS ticket found!",key.c_str());
+
+            if(aligned_session_ && h->local_offer != aligned_session_->local_offer) return false;
+
+            // Only one connection may offer this TLS 1.3 ticket. A successful
+            // renewal publishes a new holder with its own counter.
+            const bool single_use = aligned_session_ && h->ptr &&
+                                    SSL_SESSION_get_protocol_version(h->ptr) == TLS1_3_VERSION;
+
+            if(single_use) {
+                std::uint32_t unused = 0;
+
+                if(!h->cnt_loaded.compare_exchange_strong(unused, 1)) return false;
+            }
+
             // Re-evaluate freshness when consuming the cached verdict. A
             // configuration reload may have shortened OCSP/CRL TTLs.
             if(!h->ptr || !session_is_fresh(h->ptr, opt) ||
@@ -3647,7 +3710,10 @@ bool baseSSLCom<L4Proto>::load_session_if_needed() {
                 SSL_set_session(sslcom_ssl, nullptr);
                 return false;
             }
-            h->cnt_loaded.fetch_add(1, std::memory_order_relaxed);
+
+            if(aligned_session_) aligned_session_->signature = h->peer_signature;
+
+            if(!single_use) h->cnt_loaded.fetch_add(1, std::memory_order_relaxed);
             
             ret = true;
         } else {
@@ -4936,6 +5002,31 @@ int baseSSLCom<L4Proto>::upgrade_client_socket(int sock) {
         // Application control runs outside OpenSSL, before its first handshake call.
         if(hook_tls_start() == socle::ProtocolHookResult::Terminate) {
             return -1;
+        }
+
+        // The start hook has finalized SNI, ALPN and the local cipher policy.
+        // Narrow this SSL once. WANT_READ/WANT_WRITE retries reuse the result.
+        if(dupe_active()) {
+            try {
+                const auto offer = socle::dupe::parse_client_hello(client_hello_buffer());
+                const auto local = factory()->client_offer(SSL_get_SSL_CTX(sslcom_ssl));
+
+                const std::string_view alpn = opt.alpn_block ? std::string_view{} : sslcom_peer_hello_alpn_;
+                auto fingerprint = socle::dupe::apply_profiles(sslcom_ssl, offer, *local, alpn);
+
+                // A missing digest skips reuse, never the aligned handshake.
+                if(!opt.right.no_tickets && !fingerprint.empty()) {
+                    aligned_session_ = std::make_unique<AlignedSession>();
+                    aligned_session_->local_offer = local;
+                    aligned_session_->fingerprint = std::move(fingerprint);
+                    load_session_if_needed();
+                }
+            }
+            catch(const std::exception& failure) {
+                _err("SSLCom::upgrade_client_socket[%d]: dupe failed: %s", sock, failure.what());
+                fail_client_upgrade();
+                return -1;
+            }
         }
 
         ERR_clear_error();

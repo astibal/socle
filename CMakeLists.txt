@@ -26,6 +26,8 @@ add_library(socle_lib
         tcpcom.cpp
         udpcom.hpp
         udpcom.cpp
+        dupe.hpp
+        dupe.cpp
         sslcom.hpp
         sslcom.cpp
         sslcom_dh.cpp
