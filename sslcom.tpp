@@ -2140,8 +2140,8 @@ int baseSSLCom<L4Proto>::ct_verify_callback(const CT_POLICY_EVAL_CTX *ctx, const
 
                 _dia("ct: sct#%d - ret:%d,%s", i, ret_validate, socle::com::ssl::SCT_validation_status_str(res_validate));
 
-                // eliminate in Release
-                _if_deb {
+                // Keep the full SCT rendering in dump builds.
+                _if_dum {
                     const CTLOG_STORE *log_store =
                         CT_POLICY_EVAL_CTX_get0_log_store(ctx);
 
@@ -2150,9 +2150,9 @@ int baseSSLCom<L4Proto>::ct_verify_callback(const CT_POLICY_EVAL_CTX *ctx, const
 
                     auto v_of_s = string_split(bm.str(), '\n');
 
-                    _deb("    : SCT info");
+                    _dum("    : SCT info");
                     for(auto const& s: v_of_s) {
-                        _deb("%s", s.c_str());
+                        _dum("%s", s.c_str());
                     }
                 }
 

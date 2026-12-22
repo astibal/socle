@@ -31,9 +31,9 @@ void epoll::_debug_sockets(int nfds) {
             ports += " ";
 
         }
-        _deb("epoll::wait: ports: %s", ports.c_str());
+        _dum("epoll::wait: ports: %s", ports.c_str());
     } else if (nfds == 0) {
-        _deb("epoll::wait: ports: <none>");
+        _dum("epoll::wait: ports: <none>");
     }
     else {
         _deb("epoll::wait: error %d, %s", errno, string_error(errno).c_str());
@@ -206,7 +206,7 @@ void epoll::clear() {
 
 int epoll::wait(long timeout) {
 
-    _deb("epoll::wait: == begin, timeout %dms %s", timeout, enforce_in_set.empty() ? "" : "+ enforced sockets");
+    _dum("epoll::wait: == begin, timeout %dms %s", timeout, enforce_in_set.empty() ? "" : "+ enforced sockets");
 
     clear();
     
@@ -232,16 +232,16 @@ int epoll::wait(long timeout) {
     }
 
     // optimized-out in Release builds
-    _if_deb {
+    _if_dum {
         _debug_sockets(nfds);
     }
 
     if(nfds > 0) {
         int proc = process_epoll_events(nfds);
-        _deb("epoll::wait: processed %d from %d ready sockets - round %d", proc, nfds, count);
+        _dum("epoll::wait: processed %d from %d ready sockets - round %d", proc, nfds, count);
     }
     else {
-        _deb("epoll::wait: 0 ready sockets at the moment");
+        _dum("epoll::wait: 0 ready sockets at the moment");
     }
 
     enforced_to_inset();

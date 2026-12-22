@@ -1225,15 +1225,15 @@ void baseProxy::on_right_new(std::unique_ptr<baseHostCX> cx) {
 auto baseProxy::run_poll_socket_null_handler(int cur_socket, epoll::set_type& real_set, socket_set_type set_type) -> ProxyStats::poll {
     int hint_socket = poller()->hint_socket();
 
-    _if_deb {
+    _if_dum {
         if (cur_socket == hint_socket) {
             unsigned char buf[2048];
             memset(buf, 0, 2048);
             auto l = ::recv(cur_socket, buf, 2048, MSG_PEEK);
             if (l > 0) {
-                _deb("Hint socket %d data: %s", cur_socket, buf);
+                _dum("Hint socket %d data: %s", cur_socket, buf);
             } else {
-                _deb("Hint socket %d data: -none- (%d)", cur_socket, l);
+                _dum("Hint socket %d data: -none- (%d)", cur_socket, l);
             }
         }
     }

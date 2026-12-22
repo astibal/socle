@@ -52,10 +52,8 @@ using namespace log::level;
 #ifdef BUILD_RELEASE
 #define  _ext  if(false) log.ext
 #define  _dum  if(false) log.dum
-#define  _deb  if(false) log.deb
 #define  _if_ext  if(false)
 #define  _if_dum  if(false)
-#define  _if_deb  if(false)
 #else
 #define  _ext  if(*log.level() >= EXT) log.ext
 #define  _if_ext  if(*log.level() >= EXT)
@@ -63,9 +61,12 @@ using namespace log::level;
 #define  _dum  if(*log.level() >= DUM) log.dum
 #define  _if_dum  if(*log.level() >= DUM)
 
-#define  _deb  if(*log.level() >= DEB) log.deb
-#define  _if_deb  if(*log.level() >= DEB)
 #endif
+
+// Debug can be enabled at runtime in release builds.
+#define  _deb  xdeb(log)
+#define  _if_deb  _if_level(DEB)
+
 #define  _dia  if(*log.level() >= DIA) log.dia
 #define  _if_dia  if(*log.level() >= DIA)
 

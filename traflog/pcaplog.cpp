@@ -224,7 +224,10 @@ namespace socle::traflog {
             if ((self->stat_bytes_quota > 0LL and self->stat_bytes_written >= self->stat_bytes_quota) or
                 self->rotate_now) {
 
-                _dia("pcaplog::write: rotating based on %s", self->rotate_now ? "request" : "quota limit");
+                const char* reason = self->rotate_now ? "request" : "quota";
+                _dia("capture rotate phase=start reason=%s bytes=%llu quota=%llu",
+                     reason, static_cast<unsigned long long>(self->stat_bytes_written),
+                     static_cast<unsigned long long>(self->stat_bytes_quota));
                 // Keep completed captures under their original timestamped names.
                 // Reserve the replacement exclusively, including same-second rotations.
                 auto next_fs = self->FS;
@@ -234,7 +237,10 @@ namespace socle::traflog {
                 int fd;
                 while ((fd = ::open(next.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600)) < 0) {
                     if (errno != EEXIST) {
-                        throw std::runtime_error("Cannot create rotated capture: " + string_error());
+                        const int error = errno;
+                        const auto detail = string_error();
+                        _dia("capture rotate phase=create result=failed errno=%d reason=%s", error, reason);
+                        throw std::runtime_error("Cannot create rotated capture: " + detail);
                     }
                     auto dot = base.find_last_of('.');
                     next = base.substr(0, dot) + "-" + std::to_string(++collision) + base.substr(dot);
@@ -248,12 +254,14 @@ namespace socle::traflog {
                     }
                 } catch (...) {
                     ::unlink(next.c_str());
+                    _dia("capture rotate phase=retire result=failed reason=%s", reason);
                     throw;
                 }
                 self->FS.filename_full = std::move(next);
                 self->stat_bytes_written = 0;
                 self->pcap_header_written = false;
                 self->rotate_now = false;
+                _dia("capture rotate phase=complete reason=%s collisions=%u", reason, collision);
                 return true;
             }
         }
@@ -289,7 +297,7 @@ namespace socle::traflog {
 
             if(not ip_packet_hook_only) {
                 _deb("pcaplog::write[%s]/magic+ifb : about to write %dB", FS.filename_full.c_str(), out.size());
-                _dum("pcaplog::write[%s]/magic+ifb : \r\n%s", FS.filename_full.c_str(),
+                _ext("pcaplog::write[%s]/magic+ifb : \r\n%s", FS.filename_full.c_str(),
                      hex_dump(out, 4, 0, true).c_str());
 
                 auto wr = writer_->write(FS.filename_full, out);
@@ -326,7 +334,7 @@ namespace socle::traflog {
 
         if(not ip_packet_hook_only) {
             _deb("pcaplog::write[%s]/tcp-hs : about to write %dB", FS.filename_full.c_str(), out.size());
-            _dum("pcaplog::write[%s]/tcp-hs : \r\n%s", FS.filename_full.c_str(), hex_dump(out, 4, 0, true).c_str());
+            _ext("pcaplog::write[%s]/tcp-hs : \r\n%s", FS.filename_full.c_str(), hex_dump(out, 4, 0, true).c_str());
 
 
             auto wr = writer_->write(FS.filename_full, out);
@@ -382,8 +390,8 @@ namespace socle::traflog {
             export_pcapng_records(out, real_details);
 
             if(not ip_packet_hook_only) {
-                _deb("pcaplog::write[%s]/tcp-data : about to write %dB", FS.filename_full.c_str(), out.size());
-                _dum("pcaplog::write[%s]/tcp-data : \r\n%s", FS.filename_full.c_str(),
+                _dum("pcaplog::write[%s]/tcp-data : about to write %dB", FS.filename_full.c_str(), out.size());
+                _ext("pcaplog::write[%s]/tcp-data : \r\n%s", FS.filename_full.c_str(),
                      hex_dump(out, 4, 0, true).c_str());
 
                 auto wr = writer_->write(FS.filename_full, out);
@@ -454,8 +462,8 @@ namespace socle::traflog {
             export_pcapng_records(out, real_details);
 
             if(not ip_packet_hook_only) {
-                _deb("pcaplog::write[%s]/udp : about to write %dB", FS.filename_full.c_str(), out.size());
-                _dum("pcaplog::write[%s]/tcp : \r\n%s", FS.filename_full.c_str(), hex_dump(out, 4, 0, true).c_str());
+                _dum("pcaplog::write[%s]/udp : about to write %dB", FS.filename_full.c_str(), out.size());
+                _ext("pcaplog::write[%s]/tcp : \r\n%s", FS.filename_full.c_str(), hex_dump(out, 4, 0, true).c_str());
 
                 auto wr = writer_->write(FS.filename_full, out);
                 _dia("pcaplog::write[%s]/udp : written %dB", FS.filename_full.c_str(), wr);

@@ -323,10 +323,10 @@ void AppHostCX::pre_read() {
 
             _deb("AppHostCX::pre_read[%s]: Creating readbuf view at <%d,%d>", c_type(), w, delta);
             buffer v = this->readbuf()->view(w, delta);
-            _deb("AppHostCX::pre_read[%s]:  = readbuf: %d bytes (allocated buffer size %d): \r\n%s", c_type(),
+            _dum("AppHostCX::pre_read[%s]:  = readbuf: %d bytes (allocated buffer size %d): \r\n%s", c_type(),
                  this->readbuf()->size(), this->readbuf()->capacity(),
                  hex_dump(this->readbuf()->data(), this->readbuf()->size(), 4, 0, true).c_str());
-            _deb("AppHostCX::pre_read[%s]:  = view of %d bytes (allocated buffer size %d): \r\n%s", c_type(), v.size(),
+            _dum("AppHostCX::pre_read[%s]:  = view of %d bytes (allocated buffer size %d): \r\n%s", c_type(), v.size(),
                  v.capacity(), hex_dump(v.data(), v.size(), 4, 0, true).c_str());
 
 
@@ -334,7 +334,7 @@ void AppHostCX::pre_read() {
                 this->flow().append('r', v);
                 _dia("AppHostCX::pre_read[%s]: detection pre-mode: salvaged %d bytes from readbuf", c_type(),
                        v.size());
-                _deb("AppHostCX::pre_read[%s]: Appended from readbuf to flow %d bytes (allocated buffer size %d): \r\n%s",
+                _dum("AppHostCX::pre_read[%s]: Appended from readbuf to flow %d bytes (allocated buffer size %d): \r\n%s",
                      c_type(), v.size(), v.capacity(), hex_dump(v.data(), v.size(), 4, 0, true).c_str());
 
                 updated = true;
@@ -392,7 +392,7 @@ void AppHostCX::pre_read() {
                 peek_read_counter += l;
                 flow().append('r',b);
 
-                _deb("AppHostCX::pre_read[%s]: Appended to flow %d bytes (allocated buffer size %d): \r\n%s",c_type(),b.size(),b.capacity(),
+                _dum("AppHostCX::pre_read[%s]: Appended to flow %d bytes (allocated buffer size %d): \r\n%s",c_type(),b.size(),b.capacity(),
                             hex_dump(b.data(),b.size(), 4, ' ', true).c_str());
                 read_limit(l);
 
